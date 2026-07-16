@@ -42,6 +42,12 @@ steps:
   # agent using its pre-installed Docker. .dockerignore at repo root controls
   # what gets copied into the image.
   - script: |
+      # Fail fast on any command error. Without this, a failed 'docker push'
+      # is masked by the trailing 'echo ##vso[...]' commands (bash uses the
+      # last command's exit code as the script's exit code), and Azure
+      # Pipelines reports the step as green while the image is broken.
+      set -e
+
       timestamp=$(date +'%Y%m%d-%H%M%S')
       fulltag="${timestamp}-$(tag)"
       fullimage="ghcr.io/$(GHCR_OWNER)/$(imageName):$fulltag"
