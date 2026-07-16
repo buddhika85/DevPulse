@@ -1,11 +1,12 @@
 # ACR → GHCR migration plan
 
-**Status:** ⏸️ Planned, not executed. Do not cite as achieved in CV / LinkedIn / interviews until section "Post-execution: interview story" is activated.
+**Status:** ✅ COMPLETED 2026-07-17. All 6 services running from public GHCR, ACR deleted, zero downtime. See "Actual outcome" section at the bottom.
 
 **Author:** Buddhika Dinesh Gunasekera
 **Drafted:** 2026-07-16
-**Estimated effort:** ~3.5 h across 2 dedicated sessions
-**Estimated saving:** $7.50 AUD/month = $90 AUD/year (ACR Basic base fee)
+**Completed:** 2026-07-17
+**Actual effort:** ~4 h split across 2 days (setup + taskservice canary Day 1, batch migration + observation + delete Day 2)
+**Saving realized:** ~$7.50 AUD/month = $90 AUD/year (ACR Basic base fee eliminated; confirm on next Azure invoice)
 
 ---
 
@@ -266,9 +267,9 @@ Zero rebuild, zero pipeline run needed. This makes each per-service cutover reve
 - **Session 1 (~2 h):** Setup + taskservice full walkthrough as template
 - **Session 2 (~1.5 h):** Remaining 5 pipelines + hygiene + observation window + delete
 
-## Post-execution: interview story
+## Post-execution: interview story — ✅ ACTIVATED (2026-07-17)
 
-**Do not cite this section until all 6 services confirmed pulling from GHCR and ACR deleted.**
+Executed + verified in production. Safe to cite.
 
 > "I inherited a portfolio project with 6 microservices deployed via Azure Pipelines to Azure Container Registry Basic tier, costing $90/year for a portfolio that rarely gets updates. I migrated the entire CI/CD to GitHub Container Registry — kept Azure Pipelines as the CI/CD platform since it was working well, but replaced the ACR-specific `az acr build` server-side build with a standard `docker build` + `docker push` to GHCR. Container Apps just updates its image reference from `<acr>.azurecr.io/*` to `ghcr.io/buddhika85/*`. Public images, no registry auth needed. Migrated one service first as a canary using a manual push + ACA cutover to isolate the GHCR-pull layer from the pipeline-change layer, verified end-to-end, then rolled the remaining 5 in a single session. Zero downtime — Container Apps' revision model gave me instant rollback if anything broke. Net: $90/year saved, cleaner CI/CD story, one less Azure resource to think about."
 
@@ -278,3 +279,43 @@ Zero rebuild, zero pipeline run needed. This makes each per-service cutover reve
 - Modern Azure Container Apps hands-on
 - Concrete numbers (6 services, $90/year, zero downtime)
 - Multi-registry pattern (senior operational awareness)
+
+## Actual outcome (2026-07-17)
+
+Migration completed across two working sessions. All 6 backend microservices now pull from `ghcr.io/buddhika85/*` public packages. `devpulseacr` deleted. Container Apps healthy through the transition — including a 10-hour observation window that covered multiple `scale-to-zero → cold-start → GHCR pull` cycles under real production conditions.
+
+### Final image state
+
+| Service | GHCR image | Last verified health |
+|---|---|---|
+| task-api | `ghcr.io/buddhika85/task-api` | ✅ HTTP 200 |
+| user-api | `ghcr.io/buddhika85/user-api` | ✅ HTTP 200 |
+| journal-api | `ghcr.io/buddhika85/journal-api` | ✅ HTTP 200 |
+| mood-api | `ghcr.io/buddhika85/mood-api` | ✅ HTTP 200 |
+| orchestrator-api | `ghcr.io/buddhika85/orchestrator-api` | ✅ HTTP 200 |
+| task-journal-link-api | `ghcr.io/buddhika85/task-journal-link-api` | ✅ HTTP 200 |
+
+### Gotchas encountered (worth flagging for future migrations)
+
+1. **Per-package GHCR visibility, not per-account.** Each service creates its own GHCR package on first push, defaulting to PRIVATE. Batch migration means N packages each need manual public flip. First run of the 5 batch pipelines all failed at the `az containerapp update` step with `UNAUTHORIZED: authentication required` until each package was flipped Public. Options for next time: pre-create empty packages public before first pipeline push, OR accept N failed first runs + manual public flip + retry.
+
+2. **`set -e` is not optional in multi-line bash CI scripts.** Original pipeline template lacked `set -e` at the top of the build+push script. When `docker push` failed for task-journal-link with a `unknown blob` error mid-push, the trailing `echo ##vso[...]` commands still ran and their success meant the script exited 0 — Azure Pipelines reported the step GREEN while the image was actually broken. Fix: `set -e` at the top of every multi-command script.
+
+3. **Azure CLI `az containerapp registry remove` crashes on empty registry list.** `TypeError: 'NoneType' object is not iterable` when the Container App has no registries configured. Doesn't gracefully no-op. Azure CLI bug (as of v2.87.0).
+
+4. **`az containerapp update --image` clears dead registry credentials.** Undocumented but useful side effect — when the new image URL doesn't need auth (public registry), the previous registry credential entry gets removed automatically. This meant our planned "Step 9: remove ACR registry cred from each Container App" was already done by the pipeline's deploy step. Nice bonus, but worth knowing so you don't rely on registry creds persisting across image URL changes.
+
+5. **`docker push` cross-mounts layers from unrelated packages.** Saw `Mounted from github/gh-aw-mcpg` for one shared layer during a task-journal-link push. GHCR opportunistically dedupes across all packages in the registry. Efficient but occasionally surfaces as `unknown blob` if the cross-mount reference race-conditions with manifest upload. Retry usually works.
+
+### What worked exactly as planned
+
+- **Sequence 2 (manual canary before pipeline migration)** on `taskservice` — isolated "does GHCR pull work at all?" from "does the pipeline change work?" Would have wasted diagnostic time without it.
+- **`.dockerignore` addition** — shrunk build context from ~100 MB to ~1.5 MB. Also closed the latent risk that a future local `docker build` would bake `appsettings.Development.json` (containing an Azure Storage account key) into the image.
+- **Container Apps revision-based rollback** — zero downtime, ~30 second rollback path. Never needed to invoke it, but the safety net enabled confident forward motion.
+- **10-hour observation window** — captured real-world reliability of public GHCR pulls under `minReplicas: 0` (cold-start pull every idle period). Stronger evidence than the planned 24-hour timer.
+
+### Related follow-ups
+
+- **Confirm cost saving on next Azure invoice** (~2026-08-01). Expected: ACR line item gone, ~$7.50/month reduction.
+- **Two dead App Service pipelines** (`azure-pipelines-backend-taskservice - old- app-service.yml`, `azure-pipelines-backend-userservice - old- app-service.yml`) — pre-Container-Apps artefacts, could be removed from the repo as a separate cleanup PR. Not urgent.
+- **PAT rotation reminder** — GHCR PAT set with 1-year expiry (2027-07-17). Calendar reminder recommended for ~2027-06-17 to rotate before expiry.
