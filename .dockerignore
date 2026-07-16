@@ -1,0 +1,62 @@
+# ------------------------------------------------------------------
+# .dockerignore — defensive exclusions for all backend Container App
+# image builds. Docker COPY reads from the local filesystem (unlike
+# Azure Pipelines which uses a git checkout), so this file protects
+# local builds from baking dev-only or secret-bearing files into
+# images. Also respected by `az acr build` — shrinks upload context.
+# ------------------------------------------------------------------
+
+# Local dev config (gitignored too — defence in depth)
+**/appsettings.Development.json
+**/appsettings.*.Development.json
+**/local.settings.json
+**/secrets.json
+**/.env
+**/.env.*
+
+# Certificates + keys
+**/*.pfx
+**/*.key
+**/*.pem
+**/*.crt
+
+# User-specific + IDE
+**/*.user
+**/*.suo
+.vs/
+.vscode/
+.idea/
+**/*.iml
+
+# Source control
+.git/
+.gitignore
+.gitattributes
+.dockerignore
+
+# Build outputs (regenerated inside image build)
+**/bin/
+**/obj/
+**/dist/
+**/publish/
+
+# Not needed for backend container images — excluded to shrink build context
+frontend/
+unitTesting/
+poweShellScripts/
+azure-pipelines-*.yml
+.editorconfig
+
+# Documentation
+README.md
+PHASE_2.md
+docs/
+LICENSE
+**/*.md
+
+# Node
+**/node_modules/
+
+# OS junk
+.DS_Store
+Thumbs.db
