@@ -1,66 +1,89 @@
+# Azure Pipelines: build MoodService Docker image + push to GHCR + deploy to Azure Container Apps.
+# Migrated from ACR-based `az acr build` to local `docker build` + GHCR push.
+# See docs/acr-to-ghcr-migration-plan.md for the full migration rationale.
+
 # Trigger the pipeline when code is pushed to the 'main' branch
 trigger:
   branches:
     include:
       - main
 
-# Define reusable variables for ACR, ACA, and deployment settings
-variables:
-  acrName: devpulseacr
-  acrLoginServer: devpulseacr-cta8h8feeua4cchz.azurecr.io
-
-  imageName: mood-api
-  resourceGroup: DevPulseRG
-  containerAppName: mood-api
-  location: australiaeast
-
-  # IMPORTANT:
-  # Keep tag simple here. Timestamp will be generated inside the script.
-  tag: $(Build.BuildId)
-
+# Ubuntu agent — has Docker pre-installed for the local build step below;
+# also runs Azure CLI natively. Same agent choice as pre-migration.
 pool:
   vmImage: ubuntu-latest
 
+# Reusable variables.
+# - DevPulse-GHCR-Secrets variable group holds GHCR_PAT (secret) + GHCR_OWNER.
+# - Inline vars are service-specific and only change if we rename the
+#   microservice or its Container App.
+variables:
+  - group: DevPulse-GHCR-Secrets
+  - name: imageName
+    value: mood-api
+  - name: resourceGroup
+    value: DevPulseRG
+  - name: containerAppName
+    value: mood-api
+  - name: tag
+    value: $(Build.BuildId)
+
 steps:
+  # Step 1: Log in to GitHub Container Registry.
+  # PAT (write:packages) comes from DevPulse-GHCR-Secrets variable group.
+  # --password-stdin keeps the PAT out of shell history and process lists.
+  - script: |
+      echo "$(GHCR_PAT)" | docker login ghcr.io -u $(GHCR_OWNER) --password-stdin
+    displayName: 'Log in to GHCR'
+
+  # Step 2: Build the Docker image locally on the agent, then push to GHCR.
+  # Previously used 'az acr build' (server-side build on ACR agents) — that
+  # was ACR-proprietary. GHCR has no equivalent, so we build on the pipeline
+  # agent using its pre-installed Docker. .dockerignore at repo root controls
+  # what gets copied into the image.
+  - script: |
+      timestamp=$(date +'%Y%m%d-%H%M%S')
+      fulltag="${timestamp}-$(tag)"
+      fullimage="ghcr.io/$(GHCR_OWNER)/$(imageName):$fulltag"
+
+      echo "Full image path: $fullimage"
+
+      echo "Building image..."
+      docker build -f backend/MoodService/Dockerfile -t "$fullimage" .
+
+      echo "Pushing image to GHCR..."
+      docker push "$fullimage"
+
+      # Publish tag + full image path as pipeline variables so the ACA
+      # deploy step can reference the exact image just built.
+      echo "##vso[task.setvariable variable=fullimage]$fullimage"
+      echo "##vso[task.setvariable variable=fulltag]$fulltag"
+    displayName: 'Build + push image to GHCR'
+
+  # Step 3: Deploy the new image to Azure Container Apps.
+  # Uses the same AzureCLI service connection as pre-migration — the ACA API
+  # still needs Azure auth. Only the --image value changed (ACR → GHCR).
+  # failOnStderr: false because docker/az can write informational output to
+  # stderr without indicating an actual error.
   - task: AzureCLI@2
-    displayName: 'Build Docker Image and Deploy to ACA'
+    displayName: 'Deploy to Azure Container Apps'
     inputs:
       azureSubscription: 'DevPulse-SP-AzContainerReg-ACA'
       scriptType: bash
       scriptLocation: inlineScript
-      failOnStderr: true
+      failOnStderr: false
       inlineScript: |
-        echo "Generating timestamp-based tag..."
-
-        # Generate timestamp safely inside Bash
-        timestamp=$(date +'%Y%m%d-%H%M%S')
-
-        # Combine timestamp + BuildId
-        fulltag="${timestamp}-$(tag)"
-
-        echo "Using image tag: $fulltag"
-        echo "Full image path: $(acrLoginServer)/$(imageName):$fulltag"
-
-        echo "Building and pushing image to ACR..."
-
-        az acr build \
-          --registry $(acrName) \
-          --image $(imageName):$fulltag \
-          --file backend/MoodService/Dockerfile \
-          .
-
-        echo "Deploying to Azure Container Apps..."
-
-        # Force ACA to pull the new image by using a unique revision suffix
         az containerapp update \
           --name $(containerAppName) \
           --resource-group $(resourceGroup) \
-          --image $(acrLoginServer)/$(imageName):$fulltag \
-          --revision-suffix $fulltag
+          --image $(fullimage) \
+          --revision-suffix $(fulltag)
 
-
-  # Step 2: Warm up the ACA endpoint to avoid cold start latency
-  # This ensures the service is responsive immediately after deployment.
+  # Step 4: Warm up the ACA endpoint to avoid cold start latency on first
+  # request. Retries up to 10 times with 5-second delays; breaks on first
+  # HTTP 200. Preserved from pre-migration pipeline — mood uses plain GET
+  # (not HEAD) unlike the other services; kept as-is to avoid behaviour
+  # changes on this specific service.
   - script: |
       echo "Warming up MoodService..."
       for i in {1..10}; do
@@ -73,4 +96,4 @@ steps:
         sleep 5
       done
     displayName: 'Warm up MoodService after deploy'
-    condition: succeeded()  # Only run this step if the previous deployment succeeded
+    condition: succeeded()
